@@ -4,6 +4,7 @@ import hilog from '@ohos.hilog';
 import fileIo from '@ohos.file.fs';
 import daemonBridge from 'libharbor_bridge.so';
 import { IpcServer } from './IpcServer';
+import { loadApps, AppEntry, AppsConfig } from './Config';
 
 const DOMAIN = 0x0000;
 const TAG = 'HarborSched';
@@ -15,19 +16,7 @@ interface TimerSpec {
   onCalendar?: string;        // systemd: "*-*-* 03:00:00" / "Sun *-*-* 00:00:00"
   onUnitActiveSec?: number;   // 秒
 }
-interface AppEntryWithTimer {
-  name: string;
-  enabled?: boolean;
-  pidfile: string;
-  bin?: string;
-  args?: string[];
-  log?: string;
-  type?: string;
-  unit?: string;
-  env?: Record<string, string>;
-  timer?: TimerSpec;
-}
-interface AppsConfigWithTimer { apps: AppEntryWithTimer[]; }
+interface AppsConfigWithTimer { apps: AppEntry[]; }
 
 // 匹配 systemd OnCalendar 字段：* 或具体值（支持逗号列表）
 function fieldMatch(expr: string, value: number): boolean {
@@ -92,7 +81,7 @@ export class Scheduler {
     // 功耗优化：有 timer 服务时 10 秒 tick（保证定时精度），否则 30 秒 tick（仅 watchdog）
     let tickMs = 30000;
     try {
-      const cfg = JSON.parse(fileIo.readTextSync(CONFIG_PATH)) as AppsConfigWithTimer;
+      const cfg = loadApps() as AppsConfigWithTimer;
       for (const app of cfg.apps) {
         if (app.timer) { tickMs = TICK_MS; break; }
       }
@@ -103,7 +92,7 @@ export class Scheduler {
 
   private readConfig(): AppsConfigWithTimer | undefined {
     try {
-      return JSON.parse(fileIo.readTextSync(CONFIG_PATH)) as AppsConfigWithTimer;
+      return loadApps() as AppsConfigWithTimer;
     } catch (e) {
       return undefined;
     }
@@ -162,7 +151,7 @@ export class Scheduler {
     }
   }
 
-  private restart(app: AppEntryWithTimer): void {
+  private restart(app: AppEntry): void {
     // 复用 IpcServer 的 RESTART 逻辑（含 unit 解析 + spawn + 去重），避免重复实现
     try {
       const result: string = this.ipc.restartService(app.name);

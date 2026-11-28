@@ -6,6 +6,7 @@ import { BusinessError } from '@ohos.base';
 import fileIo from '@ohos.file.fs';
 import daemonBridge from 'libharbor_bridge.so';
 import { brewUnitMissing, cleanupBrewApps } from './BrewUnit';
+import { loadApps, AppEntry, AppsConfig } from './Config';
 
 const DOMAIN = 0x0000;
 const TAG = 'HarborIpc';
@@ -28,18 +29,6 @@ function readToken(): string {
 }
 
 // 与 Index.ets 保持一致的配置结构
-interface AppEntry {
-  name: string;
-  enabled?: boolean;
-  type?: string;
-  unit?: string;
-  bin?: string;
-  args?: string[];
-  log?: string;
-  pidfile: string;
-  env?: Record<string, string>;
-}
-interface AppsConfig { apps: AppEntry[]; }
 interface SvcResult { bin: string; args: string[]; env: Record<string, string>; log: string; }
 
 function tokenizeExecStart(line: string): string[] {
@@ -87,8 +76,8 @@ function parseUnit(path: string): SvcResult {
 }
 
 function readConfig(): AppsConfig {
-  const text = fileIo.readTextSync(CONFIG_PATH);
-  return JSON.parse(text) as AppsConfig;
+  // 服务清单来自磁盘扫描与 exec.d；apps.json 不再参与。
+  return loadApps();
 }
 
 function findApp(name: string): AppEntry | undefined {

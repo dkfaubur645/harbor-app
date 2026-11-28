@@ -6,12 +6,12 @@ import { HarborIcon, Palette } from '../components/HarborAppearance';
 import { ServiceLog } from '../components/ServiceLog';
 import { applyTheme, saveTheme, THEME_STORAGE, ThemePreference } from '../components/ThemePreference';
 import { brewUnitMissing, cleanupBrewApps, CleanupResult } from '../ipc/BrewUnit';
+import { loadApps, AppsConfig, TimerSpec } from '../ipc/Config';
 
 const DOMAIN = 0x0000;
 const TAG = 'Harbor';
-const CONFIG_PATH = '/storage/Users/currentUser/.config/harbor/apps.json';
-
-const CONFIG_LABEL = '~/.config/harbor/apps.json';
+// 服务清单由磁盘扫描（brew opt / daemonbox units / exec.d）动态生成。
+const CONFIG_LABEL = 'brew .service 单元与 ~/.config/harbor/exec.d';
 const WIDE_WINDOW = 970;
 const THEME_VALUES: ThemePreference[] = [ThemePreference.System, ThemePreference.Light, ThemePreference.Dark];
 const THEME_OPTIONS: SelectOption[] = [{ value: '跟随系统' }, { value: '浅色' }, { value: '深色' }];
@@ -31,27 +31,6 @@ const FILTERS: ServiceFilter[] = [
 ];
 
 // ---- 数据模型 ----
-interface TimerSpec {
-  type?: string;
-  onCalendar?: string;
-  onUnitActiveSec?: number;
-}
-interface AppEntry {
-  name: string;
-  enabled?: boolean;
-  type?: string;              // 'unit' | 'exec'
-  unit?: string;
-  bin?: string;
-  args?: string[];
-  log?: string;
-  pidfile: string;
-  env?: Record<string, string>;
-  timer?: TimerSpec;
-}
-interface AppsConfig {
-  apps: AppEntry[];
-  autoHideOnLaunch?: boolean;
-}
 interface SvcResult {
   bin: string;
   args: string[];
@@ -203,8 +182,7 @@ struct Index {
     const next: ServiceState[] = [];
     let running = 0, stopped = 0, disabled = 0, errors = 0;
     try {
-      const text = fileIo.readTextSync(CONFIG_PATH);
-      const cfg = JSON.parse(text) as AppsConfig;
+      const cfg: AppsConfig = loadApps();
       for (const app of cfg.apps) {
         let bin = app.bin ?? '';
         let args = app.args ?? [];

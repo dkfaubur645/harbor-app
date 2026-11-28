@@ -15,7 +15,9 @@
   reload            让 HAP 重读配置
   ping              测试 IPC 连通性
 
-配置：~/.config/harbor/apps.json
+服务来源：~/.harmonybrew/opt/*/sh.brew.*.service、~/.config/daemonbox/units/*.service
+         以及 ~/.config/harbor/exec.d/*.json（不再使用 apps.json）
+状态：~/.config/harbor/state.json（禁用/定时器）、settings.json（autoHide）
 IPC：127.0.0.1:19876（Harbor HAP 内 TCPSocketServer）
 """
 import json
@@ -26,7 +28,13 @@ import glob
 
 HOST = "127.0.0.1"
 PORT = 19876
-CONFIG = os.path.expanduser("~/.config/harbor/apps.json")
+HARBOR_DIR = os.path.expanduser("~/.config/harbor")
+EXEC_DIR = os.path.join(HARBOR_DIR, "exec.d")
+STATE = os.path.join(HARBOR_DIR, "state.json")
+SETTINGS = os.path.join(HARBOR_DIR, "settings.json")
+LEGACY = os.path.join(HARBOR_DIR, "apps.json")
+MANUAL_UNITS = os.path.expanduser("~/.config/daemonbox/units")
+PID_DIR = "/data/storage/el2/base/cache/harbor"
 IPC_CONF = os.path.expanduser("~/.config/harbor/ipc.conf")
 CELLAR = os.path.expanduser("~/.harmonybrew/Cellar")
 BREW_OPT = os.path.expanduser("~/.harmonybrew/opt")
@@ -135,16 +143,90 @@ def ipc(cmd: str, timeout: float = 10.0) -> str:
     return data.decode(errors="replace").strip()
 
 
-def read_config() -> dict:
+def _read_json(path: str, default):
     try:
-        with open(CONFIG, encoding="utf-8") as f:
+        with open(path, encoding="utf-8") as f:
             return json.load(f)
-    except FileNotFoundError:
-        print(f"ERR 配置文件不存在: {CONFIG}", file=sys.stderr)
-        sys.exit(2)
-    except json.JSONDecodeError as e:
-        print(f"ERR 配置解析失败: {e}", file=sys.stderr)
-        sys.exit(2)
+    except (FileNotFoundError, json.JSONDecodeError):
+        return default
+
+
+def _write_json(path: str, obj) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(obj, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+
+
+def migrate_legacy() -> None:
+    """一次性导入旧 apps.json（exec 条目 -> exec.d，其余 -> state/settings），随后停用。"""
+    if not os.path.exists(LEGACY):
+        return
+    cfg = _read_json(LEGACY, None)
+    if isinstance(cfg, dict):
+        os.makedirs(EXEC_DIR, exist_ok=True)
+        state = _read_json(STATE, {})
+        disabled = list(state.get("disabled", []))
+        timers = dict(state.get("timers", {}))
+        for app in cfg.get("apps", []):
+            if app.get("type") != "unit" and app.get("bin"):
+                _write_json(os.path.join(EXEC_DIR, app["name"] + ".json"), {
+                    "name": app["name"], "bin": app["bin"], "args": app.get("args", []),
+                    "log": app.get("log", ""), "env": app.get("env", {}),
+                })
+            if app.get("enabled") is False and app["name"] not in disabled:
+                disabled.append(app["name"])
+            if app.get("timer"):
+                timers[app["name"]] = app["timer"]
+        _write_json(STATE, {"disabled": disabled, "timers": timers})
+        _write_json(SETTINGS, {"autoHideOnLaunch": bool(cfg.get("autoHideOnLaunch", False))})
+    try:
+        os.rename(LEGACY, LEGACY + ".migrated")
+    except OSError:
+        pass
+
+
+def discover_apps() -> list:
+    """服务清单：brew opt/*/sh.brew.*.service + daemonbox units + exec.d/*.json。"""
+    apps, seen = [], set()
+    for name, unit in discover_units():
+        if name in seen:
+            continue
+        seen.add(name)
+        apps.append({"name": name, "type": "unit", "unit": unit,
+                     "pidfile": os.path.join(PID_DIR, name + ".pid")})
+    if os.path.isdir(MANUAL_UNITS):
+        for unit in sorted(glob.glob(os.path.join(MANUAL_UNITS, "*.service"))):
+            name = os.path.basename(unit)[:-len(".service")]
+            if name in seen:
+                continue
+            seen.add(name)
+            apps.append({"name": name, "type": "unit", "unit": unit,
+                         "pidfile": os.path.join(PID_DIR, name + ".pid")})
+    if os.path.isdir(EXEC_DIR):
+        for path in sorted(glob.glob(os.path.join(EXEC_DIR, "*.json"))):
+            entry = _read_json(path, None)
+            if not isinstance(entry, dict) or not entry.get("name") or not entry.get("bin"):
+                continue
+            apps.append({"name": entry["name"], "type": "exec", "bin": entry["bin"],
+                         "args": entry.get("args", []), "log": entry.get("log", ""),
+                         "env": entry.get("env", {}),
+                         "pidfile": os.path.join(PID_DIR, entry["name"] + ".pid")})
+    return apps
+
+
+def read_config() -> dict:
+    migrate_legacy()
+    state = _read_json(STATE, {})
+    settings = _read_json(SETTINGS, {})
+    disabled = set(state.get("disabled", []))
+    timers = state.get("timers", {})
+    apps = discover_apps()
+    for app in apps:
+        app["enabled"] = app["name"] not in disabled
+        if app["name"] in timers:
+            app["timer"] = timers[app["name"]]
+    return {"apps": apps, "autoHideOnLaunch": bool(settings.get("autoHideOnLaunch", False))}
 
 
 def parse_ok(resp: str):
@@ -278,7 +360,7 @@ def cmd_cleanup(args):
     """清理 brew 已卸载服务的失效条目（对齐 brew services cleanup）。
 
     默认：把失效的 brew 服务标记 enabled:false（可逆，重装 formula 后可再启用）。
-    --prune：从 apps.json 彻底移除失效条目。
+    --prune：清理遗留的用户状态（磁盘发现模型下失效条目已不会出现）。
     判据统一为 brew unit 文件是否还在磁盘（仅 opt/ 路径，手工 unit 一律跳过）。
     """
     prune = "--prune" in args
@@ -404,19 +486,19 @@ def discover_units() -> list:
 
 
 def write_config(cfg: dict):
-    os.makedirs(os.path.dirname(CONFIG), exist_ok=True)
-    with open(CONFIG, "w", encoding="utf-8") as f:
-        json.dump(cfg, f, indent=2, ensure_ascii=False)
-        f.write("\n")
+    """只持久化用户状态；服务本身由磁盘发现，不再写 apps.json。"""
+    disabled = [a["name"] for a in cfg.get("apps", []) if a.get("enabled") is False]
+    timers = {a["name"]: a["timer"] for a in cfg.get("apps", []) if a.get("timer")}
+    _write_json(STATE, {"disabled": disabled, "timers": timers})
+    _write_json(SETTINGS, {"autoHideOnLaunch": bool(cfg.get("autoHideOnLaunch", False))})
 
 
 def cmd_discover(args):
-    """扫描已装 brew formula 的 .service，对比 apps.json。
+    """列出所有会自动纳入的服务（brew opt + daemonbox units + exec.d）。
 
-    discover --add <formula> [name]  把某个 unit 加入 apps.json（用 opt/ 稳定路径）
+    服务完全由磁盘发现，无需再写入 apps.json；--add 仅做兼容提示。
     """
-    cfg = read_config()
-    configured_names = {a["name"] for a in cfg["apps"]}
+    configured_names = {a["name"] for a in read_config()["apps"]}
 
     if args and args[0] == "--add":
         if len(args) < 2:
@@ -428,19 +510,8 @@ def cmd_discover(args):
         if not os.path.exists(unit):
             print(f"ERR 无此 brew service: {unit}", file=sys.stderr)
             sys.exit(1)
-        if svc_name in configured_names:
-            print(f"ERR 服务名已存在: {svc_name}", file=sys.stderr)
-            sys.exit(1)
-        pidfile = f"/data/storage/el2/base/cache/harbor/{svc_name}.pid"
-        cfg["apps"].append({
-            "name": svc_name,
-            "type": "unit",
-            "unit": unit,
-            "pidfile": pidfile,
-        })
-        write_config(cfg)
-        print(f"已加入 {svc_name} -> {unit}")
-        print("运行 'harbor reload' 让 HAP 重读配置后即可 start")
+        print(f"{svc_name} 由 .service 自动发现，无需加入配置：{unit}")
+        print("Harbor 每次启动/刷新都会重新扫描，不再使用 apps.json。")
         return
 
     units = discover_units()
@@ -448,7 +519,7 @@ def cmd_discover(args):
     for name, u in units:
         mark = "*" if name in configured_names else " "
         print(f" [{mark}] {name:<16} {u}")
-    print("\n[*] 已在 apps.json。加入新服务：harbor discover --add <formula>")
+    print("\n[*] 所有 unit 都会被自动发现；Harbor 不再读取 apps.json。")
     print("pidfile 自动设为 /data/storage/el2/base/cache/harbor/<name>.pid")
 
 

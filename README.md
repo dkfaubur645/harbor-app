@@ -52,25 +52,13 @@ the CLI, IPC status, and UI layers.
 
 ## Config
 
-`~/.config/harbor/apps.json`:
+服务清单不再来自 `apps.json`。Harbor 每次加载都会扫描：
 
-```json
-{
-  "autoHideOnLaunch": true,
-  "apps": [
-    {
-      "name": "mihomo",
-      "type": "unit",
-      "unit": "/storage/Users/currentUser/.harmonybrew/opt/mihomo/sh.brew.mihomo.service",
-      "pidfile": "/data/storage/el2/base/cache/harbor/mihomo.pid"
-    }
-  ]
-}
-```
+- `~/.harmonybrew/opt/<formula>/sh.brew.*.service`（brew 服务）
+- `~/.config/daemonbox/units/*.service`（手工 unit）
+- `~/.config/harbor/exec.d/<name>.json`（直接 exec 条目，一个服务一个文件）
 
-- `type: unit` — reads a `.service` file; `type: exec` — direct `bin`/`args`/`env`/`log`.
-- `pidfile` is required and unique per service (lives in the HAP sandbox cache).
-- `timer`: `{ "type": "calendar", "onCalendar": "*-*-* 03:00:00" }` or `{ "type": "interval", "onUnitActiveSec": 3600 }`.
+只持久化用户状态：`state.json`（禁用列表、定时器）与 `settings.json`（autoHideOnLaunch）。旧的 `apps.json` 会在首次加载时一次性迁移（exec 条目 → `exec.d/`，其余 → `state.json`/`settings.json`），随后停用删除。
 
 ## Build & install
 
